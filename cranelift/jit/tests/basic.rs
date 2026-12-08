@@ -80,6 +80,27 @@ fn panic_on_define_after_finalize() {
 }
 
 #[test]
+fn finalized_function_size() {
+    let Some(isa) = isa() else {
+        return;
+    };
+    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+
+    let compiled = define_simple_function(&mut module).unwrap();
+
+    // A function defined from raw bytes has a size we know in advance. The
+    // bytes are never executed.
+    let sig = module.make_signature();
+    let raw = module.declare_anonymous_function(&sig).unwrap();
+    module.define_function_bytes(raw, 1, &[0; 7], &[]).unwrap();
+
+    module.finalize_definitions().unwrap();
+
+    assert!(module.get_finalized_function_size(compiled) > 0);
+    assert_eq!(module.get_finalized_function_size(raw), 7);
+}
+
+#[test]
 fn switch_error() {
     use cranelift_codegen::settings;
 
