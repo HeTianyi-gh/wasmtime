@@ -7,7 +7,7 @@ use crate::{
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::Configurable;
-use cranelift_codegen::{ir, settings};
+use cranelift_codegen::{MachSrcLoc, ir, settings};
 use cranelift_control::ControlPlane;
 use cranelift_entity::SecondaryMap;
 use cranelift_module::{
@@ -15,15 +15,21 @@ use cranelift_module::{
     ModuleReloc, ModuleRelocTarget, ModuleResult,
 };
 use log::info;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::Write;
+use std::ops::Range;
 use target_lexicon::{Architecture, PointerWidth};
 
 const WRITABLE_DATA_ALIGNMENT: u64 = 0x8;
 const READONLY_DATA_ALIGNMENT: u64 = 0x1;
+
+/// Names the machine code compiled from a source location. See
+/// [`JITBuilder::perf_map_srcloc_namer`].
+type PerfMapSrclocNamer = Box<dyn Fn(ir::SourceLoc) -> Option<String> + Send>;
 
 /// A builder for `JITModule`.
 pub struct JITBuilder {
@@ -32,6 +38,7 @@ pub struct JITBuilder {
     lookup_symbols: Vec<Box<dyn Fn(&str) -> Option<*const u8> + Send>>,
     libcall_names: Box<dyn Fn(ir::LibCall) -> String + Send + Sync>,
     memory: Option<Box<dyn JITMemoryProvider + Send>>,
+    perf_map_srcloc_namer: Option<PerfMapSrclocNamer>,
 }
 
 impl JITBuilder {
@@ -107,6 +114,7 @@ impl JITBuilder {
             lookup_symbols,
             libcall_names,
             memory: None,
+            perf_map_srcloc_namer: None,
         }
     }
 
@@ -165,6 +173,87 @@ impl JITBuilder {
         self.memory = Some(provider);
         self
     }
+
+    /// Name parts of a function by source location in the `perf` map file.
+    ///
+    /// When the `PERF_BUILDID_DIR` environment variable is set, the JIT writes
+    /// an entry for each function it defines to `/tmp/perf-$PID.map`, so that
+    /// Linux `perf` can attribute samples in JIT code to that function.
+    ///
+    /// With a namer set, the entry for a function compiled from CLIF is split
+    /// up. Each range of its machine code that carries an [`ir::SourceLoc`]
+    /// for which `namer` returns `Some(name)` is written as its own entry
+    /// called `name`. Code without a source location, or for which `namer`
+    /// returns `None`, keeps the name of the function. Neighboring ranges with
+    /// the same name are written as one entry.
+    ///
+    /// This is useful when one function holds code for many source-level
+    /// constructs, such as the bytecode handlers of an interpreter loop or a
+    /// function with a lot of inlined code: a profile then shows where the
+    /// time goes inside the function. Source locations are assigned with
+    /// [`ir::Function::set_srcloc`] or `FunctionBuilder::set_srcloc`.
+    ///
+    /// `namer` is only called while a map file is being written.
+    pub fn perf_map_srcloc_namer(
+        &mut self,
+        namer: Box<dyn Fn(ir::SourceLoc) -> Option<String> + Send>,
+    ) -> &mut Self {
+        self.perf_map_srcloc_namer = Some(namer);
+        self
+    }
+}
+
+/// Splits a function of `size` bytes into the entries to write to the `perf`
+/// map file for it, as ranges of offsets into the function and their names.
+///
+/// The entries cover the whole function, in order and without overlap, which
+/// is what `perf` needs to resolve an address to a single name.
+fn perf_map_entries<'a>(
+    size: usize,
+    name: &'a str,
+    srclocs: &[MachSrcLoc],
+    namer: Option<&(dyn Fn(ir::SourceLoc) -> Option<String> + Send)>,
+) -> Vec<(Range<usize>, Cow<'a, str>)> {
+    let mut entries: Vec<(Range<usize>, Cow<'a, str>)> = Vec::new();
+    let mut push = |range: Range<usize>, name: Cow<'a, str>| {
+        if range.is_empty() {
+            return;
+        }
+        match entries.last_mut() {
+            Some((last, last_name)) if last.end == range.start && *last_name == name => {
+                last.end = range.end;
+            }
+            _ => entries.push((range, name)),
+        }
+    };
+
+    // `srclocs` is sorted by start offset and its ranges do not overlap. The
+    // code before, between and after the ranges that get a name of their own
+    // keeps the name of the function.
+    let mut unnamed_start = 0;
+    if let Some(namer) = namer {
+        for srcloc in srclocs {
+            let loc = srcloc.loc.as_abs();
+            if loc.is_default() {
+                continue;
+            }
+            let Some(range_name) = namer(loc) else {
+                continue;
+            };
+            let start = (srcloc.start as usize).clamp(unnamed_start, size);
+            let end = (srcloc.end as usize).clamp(start, size);
+            push(unnamed_start..start, Cow::Borrowed(name));
+            push(start..end, Cow::Owned(range_name));
+            unnamed_start = end;
+        }
+    }
+    push(unnamed_start..size, Cow::Borrowed(name));
+
+    // An empty function still gets an entry, as it always has.
+    if entries.is_empty() {
+        entries.push((0..size, Cow::Borrowed(name)));
+    }
+    entries
 }
 
 /// A wrapper that impls Send for the contents.
@@ -192,6 +281,7 @@ pub struct JITModule {
     code_ranges: BTreeMap<usize, (usize, FuncId)>,
     functions_to_finalize: Vec<FuncId>,
     data_objects_to_finalize: Vec<DataId>,
+    perf_map_srcloc_namer: Option<PerfMapSrclocNamer>,
 }
 
 impl JITModule {
@@ -310,7 +400,13 @@ impl JITModule {
         (compiled.ptr(), compiled.size())
     }
 
-    fn record_function_for_perf(&self, ptr: *const u8, size: usize, name: &str) {
+    fn record_function_for_perf(
+        &self,
+        ptr: *const u8,
+        size: usize,
+        name: &str,
+        srclocs: &[MachSrcLoc],
+    ) {
         // The Linux perf tool supports JIT code via a /tmp/perf-$PID.map file,
         // which contains memory regions and their associated names.  If we
         // are profiling with perf and saving binaries to PERF_BUILDID_DIR
@@ -323,7 +419,16 @@ impl JITModule {
                 .open(format!("/tmp/perf-{}.map", ::std::process::id()))
                 .unwrap();
 
-            let _ = writeln!(map_file, "{:x} {:x} {}", ptr as usize, size, name);
+            let namer = self.perf_map_srcloc_namer.as_deref();
+            for (range, name) in perf_map_entries(size, name, srclocs, namer) {
+                let _ = writeln!(
+                    map_file,
+                    "{:x} {:x} {}",
+                    ptr as usize + range.start,
+                    range.len(),
+                    name
+                );
+            }
         }
     }
 
@@ -388,6 +493,7 @@ impl JITModule {
             code_ranges: BTreeMap::new(),
             functions_to_finalize: Vec::new(),
             data_objects_to_finalize: Vec::new(),
+            perf_map_srcloc_namer: builder.perf_map_srcloc_namer,
         }
     }
 
@@ -528,7 +634,12 @@ impl Module for JITModule {
             JITMemoryKind::Executable,
         )?);
         let (ptr, size) = (blob.ptr(), blob.size());
-        self.record_function_for_perf(ptr, size, &decl.linkage_name(id));
+        self.record_function_for_perf(
+            ptr,
+            size,
+            &decl.linkage_name(id),
+            compiled_code.buffer.get_srclocs_sorted(),
+        );
 
         let range_start = ptr.addr();
         let range_end = range_start + size;
@@ -574,7 +685,7 @@ impl Module for JITModule {
             JITMemoryKind::Executable,
         )?);
         let (ptr, size) = (blob.ptr(), blob.size());
-        self.record_function_for_perf(ptr, size, &decl.linkage_name(id));
+        self.record_function_for_perf(ptr, size, &decl.linkage_name(id), &[]);
 
         self.functions_to_finalize.push(id);
 
@@ -721,3 +832,95 @@ const _ASSERT_JIT_MODULE_IS_SEND: () = {
     const fn assert_is_send<T: Send>() {}
     assert_is_send::<JITModule>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::perf_map_entries;
+    use cranelift_codegen::MachSrcLoc;
+    use cranelift_codegen::ir::{MaybeRelSourceLoc, SourceLoc};
+    use std::borrow::Cow;
+    use std::ops::Range;
+
+    fn srcloc(range: Range<u32>, loc: u32) -> MachSrcLoc {
+        MachSrcLoc {
+            start: range.start,
+            end: range.end,
+            loc: MaybeRelSourceLoc::abs(SourceLoc::new(loc)),
+        }
+    }
+
+    /// Names source locations 1 and 2, and leaves every other one unnamed. It
+    /// must never be asked about code that has no source location.
+    fn namer(loc: SourceLoc) -> Option<String> {
+        assert!(!loc.is_default());
+        match loc.bits() {
+            1 => Some("one".to_owned()),
+            2 => Some("two".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn entries(size: usize, srclocs: &[MachSrcLoc]) -> Vec<(Range<usize>, Cow<'static, str>)> {
+        perf_map_entries(size, "func", srclocs, Some(&namer))
+    }
+
+    #[test]
+    fn perf_map_entry_is_the_whole_function_without_a_namer() {
+        let srclocs = [srcloc(0x08..0x10, 1)];
+        assert_eq!(
+            perf_map_entries(0x40, "func", &srclocs, None),
+            [(0..0x40, "func".into())]
+        );
+        assert_eq!(
+            perf_map_entries(0, "func", &[], None),
+            [(0..0, "func".into())]
+        );
+    }
+
+    #[test]
+    fn perf_map_entries_name_ranges_and_fill_the_gaps() {
+        let srclocs = [srcloc(0x08..0x10, 1), srcloc(0x18..0x20, 2)];
+        assert_eq!(
+            entries(0x40, &srclocs),
+            [
+                (0x00..0x08, "func".into()),
+                (0x08..0x10, "one".into()),
+                (0x10..0x18, "func".into()),
+                (0x18..0x20, "two".into()),
+                (0x20..0x40, "func".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn perf_map_entries_merge_neighbors_with_the_same_name() {
+        // Adjacent ranges with one name become one entry. Code that the namer
+        // does not name, or that has no source location, merges with the
+        // surrounding function.
+        let srclocs = [
+            srcloc(0x00..0x08, 1),
+            srcloc(0x08..0x10, 1),
+            srcloc(0x10..0x18, 3),
+            srcloc(0x18..0x20, SourceLoc::default().bits()),
+            srcloc(0x20..0x28, 2),
+        ];
+        assert_eq!(
+            entries(0x30, &srclocs),
+            [
+                (0x00..0x10, "one".into()),
+                (0x10..0x20, "func".into()),
+                (0x20..0x28, "two".into()),
+                (0x28..0x30, "func".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn perf_map_entries_stay_inside_the_function() {
+        let srclocs = [srcloc(0x08..0x30, 1), srcloc(0x30..0x38, 2)];
+        assert_eq!(
+            entries(0x20, &srclocs),
+            [(0x00..0x08, "func".into()), (0x08..0x20, "one".into())]
+        );
+    }
+}
