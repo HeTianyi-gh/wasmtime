@@ -278,11 +278,7 @@ impl JITModule {
         }
     }
 
-    /// Returns the address of a finalized function.
-    ///
-    /// The pointer remains valid until either [`JITModule::free_memory`] is called or in the future
-    /// some way of deallocating this individual function is used.
-    pub fn get_finalized_function(&self, func_id: FuncId) -> *const u8 {
+    fn finalized_function(&self, func_id: FuncId) -> &CompiledBlob {
         let info = &self.compiled_functions[func_id];
         assert!(
             !self.functions_to_finalize.iter().any(|x| *x == func_id),
@@ -290,7 +286,23 @@ impl JITModule {
         );
         info.as_ref()
             .expect("function must be compiled before it can be finalized")
-            .ptr()
+    }
+
+    /// Returns the address of a finalized function.
+    ///
+    /// The pointer remains valid until either [`JITModule::free_memory`] is called or in the future
+    /// some way of deallocating this individual function is used.
+    pub fn get_finalized_function(&self, func_id: FuncId) -> *const u8 {
+        self.finalized_function(func_id).ptr()
+    }
+
+    /// Returns the size in bytes of a finalized function's machine code.
+    ///
+    /// Together with [`JITModule::get_finalized_function`] this gives the
+    /// address range that the function's code occupies. The size does not
+    /// include any veneers or GOT entries that the JIT placed after the code.
+    pub fn get_finalized_function_size(&self, func_id: FuncId) -> usize {
+        self.finalized_function(func_id).size()
     }
 
     /// Returns the address and size of a finalized data object.
