@@ -1,0 +1,255 @@
+test compile precise-output
+set opt_level=speed
+target x86_64
+
+;; Addition of 256-bit numbers.
+function %add256(i64, i64, i64, i64, i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    v5 = load.i64 notrap v0
+    v6 = load.i64 notrap v0+8
+    v7 = load.i64 notrap v0+16
+    v8 = load.i64 notrap v0+24
+    v9, v10 = uadd_overflow v5, v1
+    v11, v12 = uadd_overflow_cin v6, v2, v10
+    v13, v14 = uadd_overflow_cin v7, v3, v12
+    v15, v16 = uadd_overflow_cin v8, v4, v14
+    store notrap v9, v0
+    store notrap v11, v0+8
+    store notrap v13, v0+16
+    store notrap v15, v0+24
+    return
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov r9, qword ptr [rdi]
+;   mov r10, qword ptr [rdi+0x8]
+;   mov r11, qword ptr [rdi+0x10]
+;   mov rax, qword ptr [rdi+0x18]
+;   add r9, rsi
+;   adc r10, rdx
+;   adc r11, rcx
+;   adc rax, r8
+;   mov qword ptr [rdi], r9
+;   mov qword ptr [rdi+0x8], r10
+;   mov qword ptr [rdi+0x10], r11
+;   mov qword ptr [rdi+0x18], rax
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq (%rdi), %r9
+;   movq 8(%rdi), %r10
+;   movq 0x10(%rdi), %r11
+;   movq 0x18(%rdi), %rax
+;   addq %rsi, %r9
+;   adcq %rdx, %r10
+;   adcq %rcx, %r11
+;   adcq %r8, %rax
+;   movq %r9, (%rdi)
+;   movq %r10, 8(%rdi)
+;   movq %r11, 0x10(%rdi)
+;   movq %rax, 0x18(%rdi)
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; Only the last borrow is used, and the operands stay alive.
+function %ult256(i64, i64, i64, i64, i64) -> i8, i64 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    v5, v6 = usub_overflow v1, v2
+    v7, v8 = usub_overflow_bin v2, v3, v6
+    v9, v10 = usub_overflow_bin v3, v4, v8
+    v11, v12 = usub_overflow_bin v4, v1, v10
+    return v12, v1
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   cmp rsi, rdx
+;   sbb rdx, rcx
+;   sbb rcx, r8
+;   sbb r8, rsi
+;   setb al
+;   mov rdx, rsi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   cmpq %rdx, %rsi
+;   sbbq %rcx, %rdx
+;   sbbq %r8, %rcx
+;   sbbq %rsi, %r8
+;   setb %al
+;   movq %rsi, %rdx
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; Only the borrows are used, so loads can become operands.
+function %ult128_from_memory(i64, i64, i64) -> i8 {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = load.i64 v2
+    v4, v5 = usub_overflow v0, v3
+    v6 = load.i64 v2+8
+    v7, v8 = usub_overflow_bin v1, v6, v5
+    return v8
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   cmp rdi, qword ptr [rdx]
+;   sbb rsi, qword ptr [rdx+0x8]
+;   setb al
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   cmpq (%rdx), %rdi ; trap: heap_oob
+;   sbbq 8(%rdx), %rsi ; trap: heap_oob
+;   setb %al
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; The first sum is used before the second addition: the carry needs a register.
+function %result_used_between(i64, i64, i64, i64) -> i64, i64 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4, v5 = uadd_overflow v0, v1
+    store notrap v4, v0
+    v6, v7 = uadd_overflow_cin v2, v3, v5
+    return v4, v6
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov rax, rdi
+;   add rax, rsi
+;   mov r11, rdi
+;   setb dil
+;   mov qword ptr [r11], rax
+;   neg dil
+;   adc rdx, rcx
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq %rdi, %rax
+;   addq %rsi, %rax
+;   movq %rdi, %r11
+;   setb %dil
+;   movq %rax, (%r11)
+;   negb %dil
+;   adcq %rcx, %rdx
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; Zeroing a register changes the flags, so it must not come between two
+;; additions.
+function %zero_operand(i64, i64) -> i64, i64, i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3, v4 = uadd_overflow v0, v1
+    v5, v6 = uadd_overflow_cin v2, v0, v4
+    v7, v8 = uadd_overflow_cin v2, v1, v6
+    return v3, v5, v7
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   uninit  rdx
+;   xor edx, edx
+;   mov rax, rdi
+;   add rax, rsi
+;   mov rcx, rdx
+;   adc rcx, rdi
+;   adc rdx, rsi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   xorl %edx, %edx
+;   movq %rdi, %rax
+;   addq %rsi, %rax
+;   movq %rdx, %rcx
+;   adcq %rdi, %rcx
+;   adcq %rsi, %rdx
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+;; The carry is also a result of its own: it needs a register anyway, and the
+;; first addition must not be emitted twice.
+function %carry_used_twice(i64, i64) -> i64, i64, i8 tail {
+block0(v0: i64, v1: i64):
+    v2, v3 = uadd_overflow v0, v1
+    v4, v5 = uadd_overflow_cin v0, v0, v3
+    return v2, v4, v3
+}
+
+; VCode:
+;   push rbp
+;   mov rbp, rsp
+; block0:
+;   mov rax, rdi
+;   add rax, rsi
+;   setb dl
+;   mov rsi, rdx
+;   neg sil
+;   mov rcx, rdi
+;   adc rcx, rdi
+;   mov rsp, rbp
+;   pop rbp
+;   ret
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+; block1: ; offset 0x4
+;   movq %rdi, %rax
+;   addq %rsi, %rax
+;   setb %dl
+;   movq %rdx, %rsi
+;   negb %sil
+;   movq %rdi, %rcx
+;   adcq %rdi, %rcx
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq

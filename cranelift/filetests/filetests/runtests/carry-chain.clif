@@ -1,0 +1,87 @@
+test interpret
+test run
+set opt_level=none
+target x86_64
+target aarch64
+target riscv64
+set opt_level=speed
+target x86_64
+target aarch64
+target riscv64
+
+function %add256(i64, i64, i64, i64) -> i64, i64, i64, i64 tail {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4, v5 = uadd_overflow v0, v1
+    v6, v7 = uadd_overflow_cin v2, v3, v5
+    v8, v9 = uadd_overflow_cin v0, v3, v7
+    v10, v11 = uadd_overflow_cin v1, v2, v9
+    return v4, v6, v8, v10
+}
+; run: %add256(1, 2, 3, 4) == [3, 7, 5, 5]
+; run: %add256(-1, 1, -1, 0) == [0, 0, 0, 1]
+; run: %add256(-1, 1, 5, 6) == [0, 12, 5, 7]
+; run: %add256(-1, -1, -1, -1) == [-2, -1, -1, -1]
+
+function %ult256(i64, i64, i64, i64) -> i8 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4, v5 = usub_overflow v0, v1
+    v6, v7 = usub_overflow_bin v2, v3, v5
+    v8, v9 = usub_overflow_bin v1, v0, v7
+    v10, v11 = usub_overflow_bin v3, v2, v9
+    return v11
+}
+; run: %ult256(1, 2, 3, 3) == 0
+; run: %ult256(2, 1, 3, 3) == 1
+; run: %ult256(1, 1, 3, 4) == 0
+; run: %ult256(1, 1, 4, 3) == 1
+; run: %ult256(0, -1, 3, 3) == 0
+; run: %ult256(5, 5, 7, 7) == 0
+
+function %zero_operand(i64, i64) -> i64, i64, i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3, v4 = uadd_overflow v0, v1
+    v5, v6 = uadd_overflow_cin v2, v0, v4
+    v7, v8 = uadd_overflow_cin v2, v1, v6
+    return v3, v5, v7
+}
+; run: %zero_operand(1, 2) == [3, 1, 2]
+; run: %zero_operand(-1, 1) == [0, 0, 2]
+
+;; The first addition must use what was in memory before the store.
+function %store_between(i64, i64, i64) -> i64, i64, i64 tail {
+    ss0 = explicit_slot 8
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = stack_addr.i64 ss0
+    store v1, v3
+    v4 = load.i64 v3
+    v5, v6 = uadd_overflow v0, v4
+    store v2, v3
+    v7 = load.i64 v3
+    v8, v9 = uadd_overflow_cin v0, v7, v6
+    v10 = load.i64 v3
+    return v5, v8, v10
+}
+; run: %store_between(1, 2, 3) == [3, 4, 3]
+; run: %store_between(-1, 2, 5) == [1, 5, 5]
+
+;; Results of the first addition are operands of the next one.
+function %result_is_operand(i64, i64) -> i64, i64, i8 tail {
+block0(v0: i64, v1: i64):
+    v2, v3 = uadd_overflow v0, v1
+    v4, v5 = uadd_overflow_cin v2, v2, v3
+    v6, v7 = usub_overflow_bin v4, v2, v5
+    return v2, v4, v7
+}
+; run: %result_is_operand(1, 2) == [3, 6, 0]
+; run: %result_is_operand(-1, -1) == [-2, -3, 1]
+; run: %result_is_operand(-1, 1) == [0, 1, 0]
+
+function %narrow(i8, i8, i32, i32) -> i8, i32 {
+block0(v0: i8, v1: i8, v2: i32, v3: i32):
+    v4, v5 = uadd_overflow v0, v1
+    v6, v7 = uadd_overflow_cin v2, v3, v5
+    return v4, v6
+}
+; run: %narrow(-1, 1, 5, 6) == [0, 12]
+; run: %narrow(1, 1, 5, 6) == [2, 11]

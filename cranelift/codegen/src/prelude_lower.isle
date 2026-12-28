@@ -299,6 +299,12 @@
 (decl pure value_used (Value) bool)
 (extern constructor value_used value_used)
 
+;; Returns whether the instruction whose second result is this carry can be
+;; emitted right in front of the only instruction that uses the carry. This is
+;; false if the definition is in another block or too far away.
+(decl pure is_carry_for_cur_inst (Value) bool)
+(extern constructor is_carry_for_cur_inst is_carry_for_cur_inst)
+
 ;; Extract the first result value of the given instruction.
 (decl first_result (Value) Inst)
 (extern extractor first_result first_result)

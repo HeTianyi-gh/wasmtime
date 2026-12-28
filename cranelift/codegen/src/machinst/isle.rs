@@ -838,6 +838,10 @@ macro_rules! isle_lower_prelude_methods {
             self.lower_ctx.value_lowered_used(val)
         }
 
+        fn is_carry_for_cur_inst(&mut self, carry: Value) -> bool {
+            self.lower_ctx.is_carry_for_cur_inst(carry)
+        }
+
         fn block_exn_successor_label(&mut self, block: &Block, exn_succ: u64) -> MachLabel {
             // The first N successors are the exceptional edges, and
             // the normal return is last; so the `exn_succ`'th

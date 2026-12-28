@@ -721,6 +721,44 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             .any(|&result| self.value_lowered_uses[result] > 0)
     }
 
+    /// Whether the instruction that defines `carry`, its second result, can be
+    /// emitted right in front of the only instruction that uses `carry`.
+    ///
+    /// That is the current instruction, or one that is itself emitted right in
+    /// front of the current instruction, with its other operands already in
+    /// registers. The first result must not be used before that point. Both
+    /// conditions together make sure that the instruction is emitted only once.
+    ///
+    /// Only looks at a few instructions, and returns `false` if the definition
+    /// is not among them.
+    pub fn is_carry_for_cur_inst(&self, carry: Value) -> bool {
+        const MAX_DISTANCE: usize = 32;
+
+        // Something further down uses it, or its user needs it in a register too.
+        if self.value_lowered_uses[carry] > 0 {
+            return false;
+        }
+        let ValueDef::Result(def_inst, 1) = self.f.dfg.value_def(carry) else {
+            return false;
+        };
+        let result = self.f.dfg.first_result(def_inst);
+        let mut users_of_carry = 0;
+        let mut next = self.cur_inst;
+        for _ in 0..MAX_DISTANCE {
+            let Some(inst) = next else { return false };
+            if inst == def_inst {
+                return users_of_carry == 1;
+            }
+            let uses = |value| self.f.dfg.inst_values(inst).any(|used| used == value);
+            if next != self.cur_inst && uses(result) {
+                return false;
+            }
+            users_of_carry += usize::from(uses(carry));
+            next = self.f.layout.prev_inst(inst);
+        }
+        false
+    }
+
     /// Record an "opportunistic def" of `val` into `regs` at the current scan
     /// position.
     ///
