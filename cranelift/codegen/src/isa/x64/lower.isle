@@ -178,8 +178,10 @@
 
 ;;;; Add with carry-in and subtract with borrow-in ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; Puts a carry or borrow into CF. Operands of the instruction that consumes CF
-;; must already be in registers, because materializing them may clobber flags.
+;; Puts a carry or borrow into CF. This may emit instructions, after which CF is
+;; live: nothing that writes flags may be emitted between this and the
+;; instruction that consumes CF. Callers take that instruction as an argument,
+;; so that it is already built, with its operands in registers.
 ;;
 ;; Recursion: bounded, since `is_carry_for_cur_inst` only looks at a few
 ;; instructions.
@@ -206,15 +208,11 @@
 (rule 1 (carry_in_flags (is_second_result carry @ (uadd_overflow_cin (fits_in_64 ty) x y c)))
       (if-let (first_result sum) carry)
       (if-let true (is_carry_for_cur_inst carry))
-      (let ((adc AssemblerOutputs (x64_adc_raw ty x y))
-            (_ Unit (emit_carry_in (carry_in_flags c))))
-        (carry_out_flags sum adc)))
+      (chain_carry c sum (x64_adc_raw ty x y)))
 (rule 1 (carry_in_flags (is_second_result carry @ (usub_overflow_bin (fits_in_64 ty) x y b)))
       (if-let (first_result diff) carry)
       (if-let true (is_carry_for_cur_inst carry))
-      (let ((sbb AssemblerOutputs (x64_sbb_raw ty x y))
-            (_ Unit (emit_carry_in (carry_in_flags b))))
-        (carry_out_flags diff sbb)))
+      (chain_carry b diff (x64_sbb_raw ty x y)))
 
 ;; In a comparison of numbers of several words, only the borrow is used. Then
 ;; the first subtraction needs no register for its result.
@@ -223,6 +221,13 @@
       (if-let true (value_is_unused diff))
       (if-let true (is_carry_for_cur_inst carry))
       (x64_cmp ty x y))
+
+;; Emits what puts `carry` into CF, and returns `arith`, which consumes it and
+;; defines `result`.
+(decl rec chain_carry (Value Value AssemblerOutputs) ProducesFlags)
+(rule (chain_carry carry result arith)
+      (let ((_ Unit (emit_carry_in (carry_in_flags carry))))
+        (carry_out_flags result arith)))
 
 (decl carry_out_flags (Value AssemblerOutputs) ProducesFlags)
 (rule (carry_out_flags result (AssemblerOutputs.RetGpr inst gpr))
